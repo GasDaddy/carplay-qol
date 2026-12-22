@@ -1,0 +1,32 @@
+[nemesis]
+version=1.2
+id=carplay.qol
+name=CarPlay Quality of Life
+type=application,service
+package-version=1.0.0
+short-desc="Car buttons that work in CarPlay, and phone switching"
+detailed-desc="With CarPlay up: MAP, phone, star and MEDIA open CarPlay Maps, Phone, Home and Now Playing, and mute also pauses. Hold the wheel phone button to move wireless CarPlay to the other paired iPhone. Without CarPlay all buttons are stock."
+changelog="First release"
+os="NEEV23.USA.*.260903"
+models="neev23_us"
+depends=!ioniq.cpkeys,!ioniq.cpswitch
+postinstall=scripts/post.sh
+preuninstall=scripts/preun.sh
+postuninstall=scripts/postun.sh
+
+[app.0]
+kind=sh
+path=bin/switch-now.sh
+uid=root
+
+[app.1]
+kind=apk
+path=app/carplay-qol.apk
+package=com.carplayqol
+
+[service.0]
+name=holdwatch
+kind=sh
+path=svc/holdwatch.sh
+uid=root
+mode=restart
