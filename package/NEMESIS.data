@@ -4,13 +4,18 @@ id=carplay.qol
 name=CarPlay Quality of Life
 type=application,service
 favicon=files/icon.png
-package-version=1.2.0
+package-version=1.2.1
 short-desc="Car buttons that work in CarPlay, and phone switching"
-detailed-desc="Car buttons for CarPlay Home, Maps, Phone, Now Playing or an app; mute also pauses. Hold the wheel phone button for 3 s to move wireless CarPlay to another iPhone. Set it up on the screen: open CarPlay Buttons. Without CarPlay, buttons are stock."
+detailed-desc="Physical buttons in CarPlay:
+- MAP, MEDIA, Phone and Star go to the CarPlay screen
+- Hold Phone 3 sec to switch iPhones over wireless CarPlay
+- Mute: pauses media
+- Favorite app button
+
+Settings menu in the app"
 changelog="A button for any CarPlay app, settings screen, star/mute fixes"
 os="NEEV23.USA.*.260903"
 models="neev23_us"
-depends=!ioniq.cpkeys,!ioniq.cpswitch
 postinstall=scripts/post.sh
 preuninstall=scripts/preun.sh
 postuninstall=scripts/postun.sh

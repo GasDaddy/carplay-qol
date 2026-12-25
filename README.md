@@ -30,11 +30,10 @@ on one anyway, reports are welcome.
 
 ## Install
 
-1. Remove `ioniq.cpkeys` and `ioniq.cpswitch` if you have them: this package replaces both.
-2. For phone switching, install NEMESIS's Wireless CarPlay (`projection.carplay-aa`), pair both iPhones and use
+1. For phone switching, install NEMESIS's Wireless CarPlay (`projection.carplay-aa`), pair both iPhones and use
    CarPlay on each once.
-3. Install `carplay.qol-<version>.zip` with NEMESIS, or from a shell:
-   `nemesis root -c 'nemesis install /path/to/carplay.qol-1.2.0.zip'`
+2. Install `carplay.qol-<version>.zip` with NEMESIS, or from a shell:
+   `nemesis root -c 'nemesis install /path/to/carplay.qol-1.2.1.zip'`
 
 To remove it, uninstall it in NEMESIS Manager. It changes no system files, and its settings and logs are deleted a minute
 later (leave the car on until then).
