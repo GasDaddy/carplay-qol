@@ -1,8 +1,10 @@
 package com.carplayqol;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Moves wireless CarPlay to another paired iPhone. No Android classes here, so it runs in host tests.
@@ -13,33 +15,51 @@ import java.util.Locale;
  *    projection". So it is cleared once no session runs.
  *  - A link that opened before that is never looked at again: it is closed and opened once more.
  *  - If the phone doesn't open the link itself, we do, as the car's own CarPlay button does.
+ *  - Connecting the new phone ends the old one's CarPlay at once. So first we ask over Bluetooth whether the
+ *    new phone is there at all, and leave CarPlay alone if it isn't. An iPhone that answers joins by itself
+ *    within seconds, next to the one with CarPlay: we wait for that, because it can also drop off again.
+ *  - The old phone can come back on its own first. Then the car waits up to 40 s for its CarPlay, which can't
+ *    start while the root service keeps it out, and nothing else can. So its link is closed at once.
+ *  - The car can have two phones on Bluetooth, and refuses to connect one that already is. Then only the
+ *    link has to be opened.
+ *  - When it has to go back, the old phone's link is up, but nothing runs on it: that is opened afresh too.
+ *  - The car lists CarPlay as running for up to 40 s while it only waits for the phone to start AirPlay over
+ *    Wi-Fi. That isn't a switch yet: only active() is. If it takes too long, the link is opened afresh.
  *  - The old phone is still on the car's Wi-Fi and takes the session back within a second. The root
  *    service (scripts/common.sh, hold_off) keeps it out for a while; accepted() tells it when.
  */
 final class Switcher {
     static final long POLL = 250;
-    static final long SWITCH_MS = 45000, BACK_MS = 30000;
-    static final long ACCEPT_AFTER = 1000, OPEN_AFTER = 3000, OPEN_EVERY = 8000, REDO_AFTER = 20000, REOPEN = 700, BT_AGAIN = 12000;
+    static final long LOOK_MS = 14000, SETTLE = 500, SETTLE_MAX = 5000, SWITCH_MS = 35000, NO_BT_MS = 15000, BACK_MS = 30000;
+    static final long ACCEPT_AFTER = 1000, OPEN_AFTER = 3000, OPEN_EVERY = 8000, REDO_AFTER = 15000, REOPEN = 700, BT_AGAIN = 7000, FRESH_AFTER = 1500;
+    static final long SKIP_MS = 5 * 60000, ENDED = 1500, EVICT_EVERY = 3000;
 
     interface Env {
         List<String[]> phones();        // paired iPhones: {address, name}
         boolean live();                 // the stock app has CarPlay running or starting
+        boolean active();               // the iPhone's CarPlay session has really started
         String address();               // PPManager's CarPlay phone, "" if none
         void clearAddress();
         String handsFree();             // hands-free phone's address or null
+        boolean joined(String a);       // on Bluetooth with the car, for calls or music
         boolean linkUp(String a);       // CarPlay (SPP) link
         boolean openLink(String a);
         boolean closeLink(String a);
         boolean connect(String a);
+        void look(String a);            // starts asking whether the phone is there
+        int near(String a);             // 1: it is, -1: it isn't, 0: don't know yet
         void accepted(String a);        // a switch to a is under way
+        boolean front();                // CarPlay is on screen
+        void show();                    // puts it there, if the car doesn't by itself
         void notice(String s);
         void log(String s);
     }
 
     private final Env e;
+    private final Map<String, Long> missed = new HashMap<>();   // address -> when a switch to it failed
     private String[] to, back;
-    private boolean busy, returning, told, stale;
-    private long start, hfAt, upAt, openedAt, reopenAt, noHfAt;
+    private boolean busy, looking, returning, told, stale, fresh, ended, front;
+    private long start, hfAt, upAt, openedAt, reopenAt, noHfAt, thereAt, joinedAt, seenAt, idleAt, evictAt;
     private int opens, redos, connects;
 
     Switcher(Env e) { this.e = e; }
@@ -50,18 +70,43 @@ final class Switcher {
     /** wanted: part of a name or an address, or null for the next phone. order: the phones setting. */
     void start(String wanted, String order, long now) {
         if (busy) { e.notice("Already switching CarPlay."); return; }
+        front = e.front();
         List<String[]> all = candidates(e.phones(), order);
         String on = current();
         boolean session = on != null;
         if (!session) on = e.handsFree();
         String[] t = pick(all, wanted, on);
+        if (wanted == null || wanted.trim().isEmpty()) t = skipMissed(all, on, t, now);
         e.log("switch: phones " + names(all) + ", on " + (on == null ? "none" : name(all, on)) + ", to " + (t == null ? "none" : t[1]));
         if (t == null) { e.notice(wanted != null ? "No paired iPhone matches \"" + wanted + "\"." : "No other iPhone is paired."); return; }
         if (session && t[0].equalsIgnoreCase(on)) { e.notice("CarPlay is already on " + t[1] + "."); return; }
         back = on == null || on.equalsIgnoreCase(t[0]) ? null : new String[] {on, name(all, on)};
+        if (!session) { go(t, now); return; }       // nothing to lose
+        e.notice("Looking for " + t[1] + "...");
+        to = t; busy = looking = true; start = now; thereAt = joinedAt = -1;
+        e.look(t[0]);
+    }
+
+    private void go(String[] t, long now) {
+        busy = false;
         e.notice("Switching CarPlay to " + t[1] + "...");
-        if (!e.connect(t[0])) { e.notice("Couldn't start the switch to " + t[1] + "."); return; }
+        if (!e.connect(t[0]) && !e.joined(t[0])) { missed(t, now); e.notice("Couldn't start the switch to " + t[1] + "."); return; }
         begin(t, false, now);
+    }
+
+    private void looked(long now) {
+        int n = e.near(to[0]);
+        boolean in = e.joined(to[0]) || e.linkUp(to[0]);
+        if (n <= 0) thereAt = -1; else if (thereAt < 0) thereAt = now;
+        if (!in) joinedAt = -1; else if (joinedAt < 0) joinedAt = now;
+        boolean ready = joinedAt >= 0 && now - joinedAt >= SETTLE || thereAt >= 0 && now - thereAt >= SETTLE_MAX;
+        if (!ready && n >= 0 && now - start < LOOK_MS) return;
+        looking = false;
+        e.log("look: " + (ready ? in ? "connected" : "there, not connected" : n < 0 ? "not there" : "no steady answer") + " after " + (now - start) + " ms");
+        if (ready) { go(to, now); return; }
+        busy = false;
+        missed(to, now);
+        e.notice(to[1] + " isn't nearby. CarPlay stays on " + back[1] + ".");
     }
 
     void status(String order) {
@@ -78,20 +123,48 @@ final class Switcher {
     }
 
     private void begin(String[] t, boolean ret, long now) {
-        to = t; returning = ret; busy = true; told = stale = false; start = now;
-        hfAt = upAt = openedAt = reopenAt = noHfAt = -1;
+        to = t; returning = ret; busy = true; looking = told = stale = fresh = ended = false; start = seenAt = now;
+        hfAt = upAt = openedAt = reopenAt = noHfAt = idleAt = evictAt = -1;
         opens = redos = connects = 0;
     }
 
     /** Every POLL ms while busy(). */
     void step(long now) {
         if (!busy) return;
-        if (to[0].equalsIgnoreCase(current())) {
+        if (looking) { looked(now); return; }
+        String on = current();
+        boolean active = on != null && e.active();
+        if (active) idleAt = -1; else if (idleAt < 0) idleAt = now;
+        ended |= !e.live() || idleAt >= 0 && now - idleAt >= ENDED;       // the old session is over
+        if (reopenAt < 0 && active && to[0].equalsIgnoreCase(on)) {
             busy = false;
-            e.notice(returning ? "Couldn't reach the other iPhone. CarPlay is back on " + to[1] + "." : "CarPlay: " + to[1]);
+            missed.remove(key(to));
+            if (!returning || front) e.show();
+            e.notice(returning ? "Couldn't switch iPhones. CarPlay is back on " + to[1] + "." : "CarPlay: " + to[1]);
             return;
         }
-        if (now - start >= (returning ? BACK_MS : SWITCH_MS)) {
+        if (ended && active && !returning && back != null && back[0].equalsIgnoreCase(on)) {      // it took CarPlay back
+            busy = false;
+            missed(to, now);
+            e.accepted(on);
+            if (front) e.show();
+            e.notice("Couldn't switch iPhones. CarPlay is back on " + back[1] + ".");
+            return;
+        }
+        if (returning && !fresh) {                  // it may look as if CarPlay is back, waiting on the old link
+            if (now - start < FRESH_AFTER) return;
+            fresh = true;
+            if (e.linkUp(to[0])) {
+                redos++;
+                e.log("link: starting afresh, closing -> " + e.closeLink(to[0]));
+                e.clearAddress();
+                reopenAt = now + REOPEN;
+            }
+            return;
+        }
+        if (e.joined(to[0]) || e.linkUp(to[0]) || to[0].equalsIgnoreCase(on)) seenAt = now;
+        if (now - start >= (returning ? BACK_MS : SWITCH_MS) || !returning && now - seenAt >= NO_BT_MS) {
+            if (!returning) missed(to, now);
             if (returning || back == null) {
                 busy = false;
                 e.notice("CarPlay didn't start on " + to[1] + ". Pick a phone in Device Connections.");
@@ -109,8 +182,17 @@ final class Switcher {
     }
 
     private void link(long now) {
-        if (e.live()) { upAt = -1; return; }        // the old session is still ending
         String a = e.address(), t = to[0];
+        boolean waiting = t.equalsIgnoreCase(a) && !e.active();     // for this phone to start AirPlay
+        if (ended && e.live() && !e.active() && !waiting && a != null && !a.isEmpty()) {
+            if (evictAt >= 0 && now - evictAt < EVICT_EVERY) return;
+            evictAt = now; upAt = hfAt = -1; noHfAt = now;
+            boolean closed = e.closeLink(a);
+            e.clearAddress();
+            e.log("link: the other phone came back first, closing -> " + closed + (e.joined(t) ? "" : ", connecting again -> " + e.connect(t)));
+            return;
+        }
+        if (e.live() && !waiting && !(returning && reopenAt >= 0)) { upAt = -1; return; }     // the old session is still ending
         boolean up = e.linkUp(t);
         if (a != null && !a.isEmpty() && !a.equalsIgnoreCase(t)) {
             if (up) stale = true;
@@ -128,7 +210,7 @@ final class Switcher {
                 e.log("link: " + (stale ? "opened too early" : "no CarPlay on it") + ", closing -> " + e.closeLink(t));
                 stale = false; upAt = -1; reopenAt = now + REOPEN;
             }
-        } else if (t.equalsIgnoreCase(e.handsFree())) {
+        } else if (e.joined(t)) {
             upAt = noHfAt = -1; stale = false;
             if (hfAt < 0) hfAt = now;
             if (opens < 3 && now - hfAt >= OPEN_AFTER && (openedAt < 0 || now - openedAt >= OPEN_EVERY)) {
@@ -163,6 +245,25 @@ final class Switcher {
         for (int i = 0; i < l.size(); i++)
             if (l.get(i)[0].equalsIgnoreCase(on)) return l.size() == 1 ? null : l.get((i + 1) % l.size());
         return l.get(0);
+    }
+
+    private static String key(String[] p) { return p[0].toUpperCase(Locale.US); }
+    private void missed(String[] p, long now) { missed.put(key(p), now); }
+
+    /** With three or more phones, one that isn't there would get every turn: pass over those that failed
+     *  in the last few minutes. If that leaves none, all of them get another turn. */
+    private String[] skipMissed(List<String[]> l, String on, String[] first, long now) {
+        String[] t = first;
+        for (int i = 0; t != null && i < l.size(); i++, t = pick(l, null, t[0])) {
+            if (t[0].equalsIgnoreCase(on)) break;       // all the way round
+            Long at = missed.get(key(t));
+            if (at == null || now - at >= SKIP_MS) {
+                if (t != first) e.log("switch: passing over " + first[1] + ", not reached a moment ago");
+                return t;
+            }
+        }
+        missed.clear();
+        return first;
     }
 
     static boolean matches(String[] p, String w) {

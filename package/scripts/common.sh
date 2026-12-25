@@ -34,8 +34,39 @@ wait_for_boot() {
     while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 3; done
 }
 
+# upgrade_conf: brings the owner's settings.conf from 1.0.0 to 1.1.0. Files with home_button are left alone.
+upgrade_conf() {
+    _f=$STATE/settings.conf
+    [ -f "$_f" ] || return 0
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        case "$_line" in home_button*=*) return 0 ;; esac
+    done < "$_f"
+    _home=star
+    {
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            _k=${_line%%=*}; _v=${_line#*=}; _v=${_v%%#*}
+            while [ "${_k% }" != "$_k" ]; do _k=${_k% }; done
+            while [ "${_v% }" != "$_v" ]; do _v=${_v% }; done
+            while [ "${_v# }" != "$_v" ]; do _v=${_v# }; done
+            case "$_k" in
+                star_button) [ "$_v" = 0 ] && _home=off ;;
+                star_x) print -r -- "home_x=$_v" ;;
+                star_y) print -r -- "home_y=$_v" ;;
+                hold_ms) if [ "$_v" = 800 ]; then print -r -- "hold_ms=3000        # how long to hold before letting go"
+                         else print -r -- "$_line"; fi ;;
+                *) print -r -- "$_line" ;;
+            esac
+        done < "$_f"
+        print -r -- ""
+        print -r -- "# The button for CarPlay Home: star, screen_star, map, nav, media, off, or an Android key code"
+        print -r -- "home_button=$_home"
+        print -r -- "home_wait_ms=700    # if CarPlay wasn't on screen: how long the iPhone gets to draw it"
+    } > "$_f.$$" && chmod 644 "$_f.$$" && mv "$_f.$$" "$_f" && log "settings.conf brought up to 1.1.0"
+    true
+}
+
 load_conf() {
-    C_SWITCH=1; C_KEY=002a; C_HOLD_MS=800; C_MAX_MS=8000; C_COOLDOWN_MS=5000; C_DEBUG=0; HOLD_OFF_S=50
+    C_SWITCH=1; C_KEY=002a; C_HOLD_MS=3000; C_COOLDOWN_MS=5000; C_DEBUG=0; HOLD_OFF_S=50
     _f=$STATE/settings.conf
     [ -f "$_f" ] || _f=$HERE/defaults/settings.conf
     [ -f "$_f" ] || return 0
@@ -65,16 +96,39 @@ send() {
     log "sent $1${2:+ to $2}"
 }
 
-# ---- the hold: a key-down and its key-up with hold_ms..8 s between them ----------------------
-# The car sends no separate code for a long press.
+# key_filter on|off: our entry in the accessibility services; "on" also restarts one that isn't running
+key_filter() {
+    load_android_env
+    _cur=$(settings get secure enabled_accessibility_services)
+    [ "$_cur" = null ] && _cur=
+    _rest=; _had=
+    _o=$IFS; IFS=:
+    for _e in $_cur; do
+        case "$_e" in "$APP"/*) _had=1 ;; ?*) _rest=${_rest:+$_rest:}$_e ;; esac
+    done
+    IFS=$_o
+    if [ -n "$_had" ]; then
+        settings put secure enabled_accessibility_services "$_rest"
+        [ -n "$_rest" ] || settings put secure accessibility_enabled 0
+    fi
+    [ "$1" = on ] || return 0
+    settings put secure enabled_accessibility_services "${_rest:+$_rest:}$APP/$APP.KeyFilter"
+    settings put secure accessibility_enabled 1
+}
+
+# ---- the hold: the button down for hold_ms ----------------------------------------------------
+# The car sends no separate code for a long press, and says nothing while a button is held. So each
+# press starts a timer, which switches when it runs out if the button is still down (press.N is there).
+# The timer is never killed: on the car, that took the whole service down with it.
 
 W_DOWN=
+W_N=0              # presses so far
 W_LAST=            # when the last switch fired; empty: none yet
 
-# hw_line <line>: sets W_FIRE to the hold's length in ms when the line ends a hold, else empty.
+# hw_line <line>: sets W_EV to down, short (let go too soon) or held when the line is one of ours.
 # Runs in the caller's shell (no subshell), so it keeps W_DOWN between lines.
 hw_line() {
-    W_FIRE=
+    W_EV=
     set -- $1
     _ts=
     while [ $# -gt 3 ]; do
@@ -89,21 +143,51 @@ hw_line() {
     is_uint "$_s" && is_uint "$_u" || return 0
     _ms=$(( 10#$_s * 1000 + 10#$_u / 1000 ))
     case "$3" in
-        00000001) W_DOWN=$_ms ;;
-        00000000)
-            [ -n "$W_DOWN" ] || return 0
-            _held=$(( _ms - W_DOWN ))
-            W_DOWN=
+        00000001)
             # Event times are clock times, so _ms wraps in mksh's 32-bit maths. Differences stay right;
             # a negative one means the clock was set back or it was long ago, so it's no cooldown.
             _since=$C_COOLDOWN_MS
             [ -n "$W_LAST" ] && _since=$(( _ms - W_LAST ))
             [ "$_since" -lt 0 ] && _since=$C_COOLDOWN_MS
-            if [ "$_held" -ge "$C_HOLD_MS" ] && [ "$_held" -le "$C_MAX_MS" ] && [ "$_since" -ge "$C_COOLDOWN_MS" ]; then
-                W_LAST=$_ms
-                W_FIRE=$_held
-            fi
-            ;;
+            [ "$_since" -ge "$C_COOLDOWN_MS" ] || return 0
+            W_DOWN=$_ms
+            W_EV=down ;;
+        00000000)
+            [ -n "$W_DOWN" ] || return 0
+            _held=$(( _ms - W_DOWN ))
+            W_DOWN=
+            if [ "$_held" -ge "$C_HOLD_MS" ]; then W_LAST=$_ms; W_EV=held; else W_EV=short; fi ;;
+    esac
+}
+
+now_ms() { read -r _a _b < /proc/uptime; _a=${_a%%.*}${_a#*.}; NOW=$(( 10#$_a * 10 )); }
+
+# hold_timer: in the background, from the moment the button goes down
+hold_timer() {
+    exec 3<&-
+    now_ms; _end=$((NOW + C_HOLD_MS))
+    [ "$C_HOLD_MS" -ge 1000 ] && sleep $((C_HOLD_MS / 1000))       # toolbox sleep: whole seconds only
+    now_ms
+    while [ "$NOW" -lt "$_end" ]; do sleep 0; now_ms; done
+    [ -f "$STATE/press.$1" ] || exit 0          # let go
+    log "button held for $C_HOLD_MS ms"
+    trace
+    session_macs
+    send SWITCH
+    hold_off "$MACS"
+}
+
+# hold_event: acts on what hw_line found
+hold_event() {
+    case "$W_EV" in
+        down)
+            load_conf             # so changes on the settings screen work from the next press
+            [ "$C_SWITCH" = 1 ] || { W_DOWN=; return 0; }
+            rm -f "$STATE/press.$W_N"      # by name: the service runs with set -f, so no wildcards
+            W_N=$((W_N + 1)); : > "$STATE/press.$W_N"
+            hold_timer $W_N & ;;
+        short|lost)
+            rm -f "$STATE/press.$W_N" ;;
     esac
 }
 
@@ -127,13 +211,13 @@ wheel_dev() {
 
 # raw_line <hd line>: feeds one event to hw_line. Little-endian: sec(4) usec(4) type(2) code(2) value(4)
 raw_line() {
-    W_FIRE=
+    W_EV=
     set -- $1
     [ $# -ge 17 ] || return 0
     case "$1" in *:) ;; *) return 0 ;; esac
     shift
     # SYN_DROPPED: events were lost, so forget a half-seen press
-    [ "${10}${9}${12}${11}" = 00000003 ] && { W_DOWN=; return 0; }
+    [ "${10}${9}${12}${11}" = 00000003 ] && { W_DOWN=; W_EV=lost; return 0; }
     [ "${10}${9}" = 0001 ] || return 0
     _us=$(( 0x$8$7$6$5 ))
     while [ ${#_us} -lt 6 ]; do _us=0$_us; done
@@ -143,14 +227,16 @@ raw_line() {
 # ---- debug=1: 100 s of the head unit's log for each switch ------------------------------------
 # Its own log only keeps about a minute. Five files, reused in turn. They hold phone names and
 # Bluetooth addresses: look before sharing one.
-TRACE_N=0
 trace() {
     [ "$C_DEBUG" = 1 ] || return 0
+    TRACE_N=0
+    [ -f "$STATE/trace.n" ] && read -r TRACE_N < "$STATE/trace.n"
+    is_uint "$TRACE_N" || TRACE_N=0
     _t=$STATE/trace-$TRACE_N.log
-    TRACE_N=$(( (TRACE_N + 1) % 5 ))
+    print -r -- $(( (TRACE_N + 1) % 5 )) > "$STATE/trace.n"
     rm -f "$_t"
     (
-        logcat -v time -f "$_t" CarPlayQoL:V WlcpBridge:V BTCMService:V CarPlay_:I Iap2Service:V PhoneProjection:I '*:S' 3<&- &
+        logcat -b main -b system -b events -v time -f "$_t" '[1313164544]:V' hostapd:V SoftapController:V dnsmasq:V Netd:V CarPlayQoL:V WlcpBridge:V BTCMService:V CarPlay_:I Iap2Service:V PhoneProjection:I '*:S' 3<&- &
         _lp=$!
         sleep 100
         kill $_lp
@@ -238,13 +324,23 @@ block() {
 
 read_app() { S_NOW=; [ -f "$APPFILE" ] && read -r S_NOW < "$APPFILE"; true; }
 
+# clients_now: for debug=1, who is on the car's hotspot
+clients_now() {
+    on_hotspot || { log "hotspot: off"; return 0; }
+    ip neigh | while read -r _a _d1 _dev _d2 _m _x; do
+        [ "$_dev" = wlan0 ] && [ "$_d2" = lladdr ] && log "hotspot: ${_m#??:??:??:??:} $_x"
+    done
+}
+
 # hold_off <mac>: in the background. Waits for the app to accept the switch (files/switch changes),
 # then blocks the old phone until the time is up or the app goes back to it (it changes again).
 hold_off() {
     exec 3<&-
     [ -n "$1" ] && [ "$HOLD_OFF_S" -gt 0 ] || return 0
     _was=$S_LAST
-    for _i in 1 2 3 4 5; do
+    _i=0
+    while [ $_i -lt 18 ]; do        # the app first looks whether the other phone is there
+        _i=$((_i + 1))
         sleep 1
         read_app
         [ -n "$S_NOW" ] && [ "$S_NOW" != "$_was" ] && break
@@ -261,6 +357,7 @@ hold_off() {
         _i=$((_i + 1))
         read_app
         [ "$S_NOW" = "$_mine" ] || break
+        [ "$C_DEBUG" = 1 ] && [ $((_i % 5)) = 0 ] && clients_now
     done
     read -r _id < "$STATE/block.id"
     [ "$_id" = "$_mine" ] || return 0      # a newer switch took over

@@ -9,28 +9,38 @@ import android.os.SystemClock;
 import com.hkmc.mode.ModeKeyListener;
 import com.hkmc.mode.ModeManager;
 
-/** Stays up: watches mute and the star and MEDIA keys, and runs phone switches on their own thread. */
+/** Stays up: watches mute and the home and MEDIA keys, and runs phone switches on their own thread. */
 public class MainService extends Service {
-    private static final int KEY_MEDIA = 251;           // KEYCODE_SHORTCUT_MEDIA
     private final Handler main = new Handler();
     private HandlerThread thread;
     private Handler worker;
     private Switcher switcher;
     private Mute mute;
+    static Remote remote;               // KeyFilter uses it too
     private ModeManager modes;
 
     private final ModeKeyListener keys = new ModeKeyListener() {
-        @Override public void onAllKeyForService(int action, int flags, int dev, final int key, int scan, int meta, int rep, boolean handled) {
-            if (action != 1) return;
-            if (key == Star.KEY) main.post(new Runnable() { public void run() { Star.press(MainService.this, Conf.load()); } });
-            // twice: after the car's own media screen has opened, and once more in case that was slow
-            if (key == KEY_MEDIA) for (long d : new long[] {400, 1100}) main.postDelayed(new Runnable() { public void run() {
-                if (Conf.load().on("media_button") && CarPlay.up(MainService.this)) CarPlay.show(MainService.this, CarPlay.URL, "nowplaying:");
-            } }, d);
+        @Override public void onAllKeyForService(final int action, int flags, int dev, final int key, int scan, int meta, int rep, boolean handled) {
+            if (action == 0 && rep == 0 || action == 1) main.post(new Runnable() { public void run() { key(action, key); } });
         }
     };
 
-    private final Runnable poll = new Runnable() { public void run() { mute.poll(); main.postDelayed(this, 200); } };
+    private void key(int action, int key) {
+        Conf conf = Conf.load();
+        int a = conf.action(key);
+        if (a < 0 || !Buttons.told(a, key)) return;         // the rest: see KeyFilter
+        if (a == Conf.HOME) {
+            if (action == 0) Home.down(this);
+            else if (key != Buttons.MAP && key != Buttons.NAV) Home.press(this, conf, false);     // those two: see Receiver
+        } else if (a == Conf.MUSIC && key == Buttons.MEDIA && action == 1) {
+            // twice: after the car's own media screen has opened, and once more in case that was slow
+            for (long d : new long[] {400, 1100}) main.postDelayed(new Runnable() { public void run() {
+                if (CarPlay.up(MainService.this)) CarPlay.show(MainService.this, CarPlay.URL, "nowplaying:");
+            } }, d);
+        }
+    }
+
+    private final Runnable poll = new Runnable() { public void run() { main.postDelayed(this, mute.poll()); } };
     private final Runnable step = new Runnable() { public void run() {
         try { switcher.step(SystemClock.elapsedRealtime()); } catch (Throwable t) { L.w("switch", t); switcher.stop(); }
         if (switcher.busy()) worker.postDelayed(this, Switcher.POLL);
@@ -42,11 +52,14 @@ public class MainService extends Service {
         thread.start();
         worker = new Handler(thread.getLooper());
         switcher = new Switcher(new Car(this));
+        remote = new Remote(this);
         mute = new Mute(this);
-        Star.warm();
+        Root.sweep();
+        Home.warm(this);
         try { modes = new ModeManager(this); modes.registerModeKeyListener(keys, CarPlay.MODE); }
         catch (Throwable t) { L.w("key listener", t); }
         main.post(poll);
+        KeyFilter.sync(this, false);
         L.i("service up");
     }
 
@@ -56,6 +69,7 @@ public class MainService extends Service {
             Conf c = Conf.load();
             try {
                 if (a.endsWith("STATUS")) { switcher.status(c.str("phones")); return; }
+                if (to == null && CarPlay.inCall(MainService.this)) { L.i("switch: not during a call"); return; }
                 boolean was = switcher.busy();
                 switcher.start(to, c.str("phones"), SystemClock.elapsedRealtime());
                 if (!was && switcher.busy()) worker.postDelayed(step, Switcher.POLL);
@@ -67,8 +81,9 @@ public class MainService extends Service {
 
     @Override public void onDestroy() {
         main.removeCallbacksAndMessages(null);
-        thread.quit();
         mute.close();
+        thread.quit();
+        remote.close();
         try { modes.unregisterModeKeyListener(keys); } catch (Throwable t) { /* never registered */ }
         super.onDestroy();
     }

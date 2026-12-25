@@ -1,76 +1,55 @@
 package com.carplayqol;
 
-import android.content.ComponentName;
 import android.content.Context;
-import android.content.Intent;
-import android.content.ServiceConnection;
 import android.media.AudioManager;
-import android.os.IBinder;
-import android.os.Parcel;
-import android.os.SystemClock;
 import com.hkmc.media.MicomAudioManager;
 
 /** Mute also pauses CarPlay, un-mute plays again. The mute key never reaches apps, so the car's mute
- *  state is polled. */
-final class Mute implements ServiceConnection {
+ *  state is polled.
+ *  To pause, we ask Android for the speakers for a moment. The stock CarPlay app then borrows the audio from the
+ *  iPhone, which pauses by itself and goes on when it gets the audio back. We never play anything, and the
+ *  car's source and its mute stay as they are.
+ *  Not the stock app's Play/Pause command: on wireless CarPlay it always means Play, and un-mutes the car. */
+final class Mute implements AudioManager.OnAudioFocusChangeListener {
     private final Context c;
+    private final AudioManager speakers;
+    private final MutePress press = new MutePress();
     private MicomAudioManager audio;
-    private IBinder remote;
-    private Boolean was;                    // null: CarPlay isn't up
-    private boolean paused;
-    private long pausedAt;
 
     Mute(Context c) {
         this.c = c;
+        speakers = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
         try { audio = new MicomAudioManager(c); } catch (Throwable t) { L.w("audio manager", t); }
-        bind();
     }
 
-    @Override public void onServiceConnected(ComponentName n, IBinder b) { remote = b; }
-    @Override public void onServiceDisconnected(ComponentName n) { remote = null; }
-
-    private void bind() {
-        try { c.bindService(new Intent("android.intent.action.REMOTE_CARPLAY_SERVICE").setPackage("com.daudio.app.dipo"), this, Context.BIND_AUTO_CREATE); }
-        catch (Throwable t) { L.w("CarPlay remote", t); }
-    }
-    void close() { try { c.unbindService(this); } catch (Throwable t) { /* not bound */ } }
-
-    void poll() {
-        if (audio == null) return;
-        if (!CarPlay.up(c)) { was = null; paused = false; return; }
-        boolean muted;
-        try { muted = audio.getUserMuteState(); } catch (Throwable t) { L.w("mute state", t); audio = null; return; }
-        if (was == null || muted == was) { was = muted; return; }
-        was = muted;
-        if (!Conf.load().on("mute_pauses")) return;
-        if (((AudioManager) c.getSystemService(Context.AUDIO_SERVICE)).getMode() != AudioManager.MODE_NORMAL) return;   // in a call
-        long now = SystemClock.elapsedRealtime();
-        if (muted && !paused) {
-            paused = toggle("pause");
-            pausedAt = now;
-        } else if (muted) {                 // muted while paused: the press was meant to play
-            toggle("play");
-            paused = false;
-            try { audio.unMuteAV(); } catch (Throwable t) { L.w("un-mute", t); }
-        } else if (paused && now - pausedAt >= 1000) {   // sooner is the car un-muting by itself after the pause
-            toggle("play");
-            paused = false;
-        }
-    }
-
-    /** IRemoteCarPlayService.sendCommand(3, 0): Pause while playing, else Play. Its pause() and play() only log. */
-    private boolean toggle(String what) {
-        if (remote == null) { bind(); return false; }
-        Parcel d = Parcel.obtain(), r = Parcel.obtain();
+    /** @return how soon to look again, in ms */
+    int poll() {
+        if (audio == null) return 1000;
         try {
-            d.writeInterfaceToken("com.hkmc.remote.media.IRemoteCarPlayService");
-            d.writeInt(3);
-            d.writeInt(0);
-            remote.transact(1, d, r, 0);
-            r.readException();
-            L.i("mute: " + what);
-            return true;
-        } catch (Throwable t) { L.w("mute: " + what, t); remote = null; return false; }
-        finally { d.recycle(); r.recycle(); }
+            boolean ours = CarPlay.up(c) && Conf.load().on("mute_pauses") && CarPlay.playing(c) && !CarPlay.inCall(c);
+            switch (press.step(audio.getUserMuteState(), ours)) {
+                case MutePress.PAUSE:
+                    int r = borrow();
+                    L.i("mute: pause" + (r == AudioManager.AUDIOFOCUS_REQUEST_GRANTED ? "" : ": the car said no (" + r + ")"));
+                    break;
+                case MutePress.RESUME:
+                    close();
+                    L.i("mute: play");
+                    break;
+            }
+        } catch (Throwable t) { L.w("mute", t); close(); audio = null; }
+        return 200;
     }
+
+    /** The car's own form of requestAudioFocus, with a media mode; -1 is none. The usual form means mode 0, and
+     *  that switches the car's source and un-mutes it. */
+    private int borrow() throws Exception {
+        return (Integer) AudioManager.class.getMethod("requestAudioFocus", AudioManager.OnAudioFocusChangeListener.class, int.class, int.class, int.class)
+                .invoke(speakers, this, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT, -1);
+    }
+
+    /** Hands the speakers back. */
+    void close() { speakers.abandonAudioFocus(this); }
+
+    @Override public void onAudioFocusChange(int change) { L.i("mute: speakers " + change); }
 }

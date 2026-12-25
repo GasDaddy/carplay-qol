@@ -8,11 +8,11 @@ SD=${QOL_SD:-/sdcard/carplay-qol}
 (
     sleep ${QOL_WAIT:-60}
     [ -f "$APPDIR/NEMESIS.data" ] && exit 0
-    for _f in settings.conf service.log service.log.old clients block.id \
+    for _f in settings.conf service.log service.log.old clients block.id holding trace.n \
               trace-0.log trace-1.log trace-2.log trace-3.log trace-4.log; do
         rm -f "$STATE/$_f"
     done
-    rm -f "$SD/log.txt" "$SD/log.old.txt"
+    rm -f "$STATE"/press.* "$SD/log.txt" "$SD/log.old.txt" "$SD/mute.txt"
     rmdir "$STATE" "$SD"            # only if nothing else is in there
 ) </dev/null >/dev/null 2>&1 &
 exit 0

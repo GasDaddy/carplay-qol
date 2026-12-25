@@ -1,16 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.carplayqol" android:versionCode="1" android:versionName="1.0.0">
+    package="com.carplayqol" android:versionCode="3" android:versionName="1.2.0">
     <uses-sdk android:minSdkVersion="19" android:targetSdkVersion="19" />
+    <!-- This car's Android refuses to close a screen without it -->
+    <uses-permission android:name="android.permission.GET_TASKS" />
     <uses-permission android:name="android.permission.BLUETOOTH" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
-    <application android:allowBackup="false" android:label="@string/app_name">
-        <!-- The first three are ordered broadcasts from the car's ModeManagerService. Priority 999:
-             seen before the stock navigation, so MAP can be kept from it while CarPlay is up. -->
+    <!-- without it Android leaves us out of BOOT_COMPLETED, and star, MEDIA and mute wait for the first MAP or phone press -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <application android:icon="@drawable/icon" android:allowBackup="false" android:label="@string/app_name">
+        <!-- The first four are ordered broadcasts from the car's ModeManagerService. Priority 999:
+             seen before the stock navigation, so MAP and NAV can be kept from it while CarPlay is up. -->
         <receiver android:name=".Receiver" android:exported="true">
             <intent-filter android:priority="999">
                 <action android:name="com.hkmc.intent.action.MAP_SHORTCUT" />
+                <action android:name="com.hkmc.intent.action.NAVI_SHORTCUT" />
                 <action android:name="com.hkmc.intent.action.CARPLAY_CALL_SHORTCUT" />
                 <action android:name="com.mobis.intent.action.SWRC_CUSTOM_SHORTCUT" />
             </intent-filter>
@@ -21,5 +26,18 @@
             </intent-filter>
         </receiver>
         <service android:name=".MainService" android:exported="false" />
+        <service android:name=".KeyFilter" android:exported="true" android:label="@string/app_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/key_filter" />
+        </service>
+        <activity android:name=".SettingsActivity" android:label="@string/settings_name" android:exported="true"
+            android:launchMode="singleTask" android:theme="@android:style/Theme.Black.NoTitleBar"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|locale|layoutDirection|fontScale">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>

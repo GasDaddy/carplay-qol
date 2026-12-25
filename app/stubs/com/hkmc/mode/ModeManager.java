@@ -6,5 +6,8 @@ public class ModeManager {
     public void unregisterModeKeyListener(ModeKeyListener l) {}
     public int getCurrentMode() { return 0; }
     public int[] getAvailableMediaModes() { return null; }
+    public boolean isForegroundPackage(String p) { return false; }
+    public String getSwrcCustomKey() { return null; }
+    public String getCustomKey() { return null; }
     public boolean changeMode(Integer mode) { return false; }
 }

@@ -3,8 +3,13 @@ package com.carplayqol;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothClass;
 import android.bluetooth.BluetoothDevice;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import dalvik.system.PathClassLoader;
 import java.io.File;
 import java.io.OutputStream;
@@ -12,16 +17,25 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /** The head unit for Switcher: Broadcom's Bluetooth manager and PPManager, both hidden, by reflection. */
 final class Car implements Switcher.Env {
     private static final String BTCM = "com.broadcom.bt.hfdevice.hfbtcm.HfDeviceBTCMManager";
     private static final int APPLE = 0x4c;
-    private final Context c;
+    private final Context c;            // one Car for the app's life: it listens to Bluetooth
     private Object bt;
 
-    Car(Context c) { this.c = c.getApplicationContext(); }
+    Car(Context c) {
+        this.c = c.getApplicationContext();
+        IntentFilter f = new IntentFilter(BluetoothDevice.ACTION_ACL_CONNECTED);
+        f.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
+        f.addAction(BluetoothDevice.ACTION_UUID);
+        this.c.registerReceiver(ear, f);
+    }
 
     @Override public List<String[]> phones() {
         List<String[]> r = new ArrayList<>();
@@ -44,6 +58,18 @@ final class Car implements Switcher.Env {
     }
 
     @Override public boolean live() { return CarPlay.listed(c); }
+    @Override public boolean front() { return CarPlay.front(c); }
+    /** The car mostly opens CarPlay itself within a second of its start, but not always. */
+    @Override public void show() {
+        final Handler h = new Handler(Looper.getMainLooper());
+        h.postDelayed(new Runnable() { int n; public void run() {
+            if (!CarPlay.active(c) || CarPlay.front(c) || CarPlay.inCall(c)) return;
+            L.i("switch: CarPlay isn't on screen, opening it");
+            CarPlay.show(c, CarPlay.URL, "");
+            if (++n < 2) h.postDelayed(this, 2000);
+        } }, 1500);
+    }
+    @Override public boolean active() { return CarPlay.active(c); }
 
     private Object pp() { return c.getSystemService("phoneprojection"); }
     @Override public String address() {
@@ -55,16 +81,65 @@ final class Car implements Switcher.Env {
         catch (Throwable t) { L.w("clear CarPlay address", t); }
     }
 
-    @Override public String handsFree() {
+    @Override public String handsFree() { return device("IbtcmGetHfpConnectedDevice"); }
+    @Override public boolean joined(String a) {
+        return a.equalsIgnoreCase(handsFree()) || a.equalsIgnoreCase(device("IbtcmGetA2dpConnectedDevice1"))
+                || a.equalsIgnoreCase(device("IbtcmGetA2dpConnectedDevice2"));
+    }
+    private String device(String which) {
         try {
-            Object m = manager(), d = m == null ? null : m.getClass().getMethod("IbtcmGetHfpConnectedDevice").invoke(m);
+            Object m = manager(), d = m == null ? null : m.getClass().getMethod(which).invoke(m);
             return d == null ? null : ((BluetoothDevice) d).getAddress();
-        } catch (Throwable t) { L.w("hands-free phone", t); return null; }
+        } catch (Throwable t) { L.w(which, t); return null; }
     }
     @Override public boolean linkUp(String a) { return call("IbtcmIsSppConnectedDevice", a); }
     @Override public boolean openLink(String a) { return call("IbtcmSppConnect", a); }
     @Override public boolean closeLink(String a) { return call("IbtcmSppDisconnect", a); }
     @Override public boolean connect(String a) { return call("IbtcmConnect", a); }
+
+    // Asking a paired phone for its services makes the car call it over Bluetooth, and leaves CarPlay and the
+    // connected phone alone. A phone that's there connects; for one that isn't, the list the car already had
+    // comes back after about five seconds, without a connection. One that was connected before we started listening
+    // answers too, but quickly.
+    private final Set<String> linked = Collections.synchronizedSet(new HashSet<String>());
+    private static final int QUICK_MS = 3500;
+    private volatile String asked;
+    private volatile int silent;
+    private volatile long askedAt, answerAt;
+    private volatile boolean quick;
+    private final BroadcastReceiver ear = new BroadcastReceiver() { @Override public void onReceive(Context x, Intent i) {
+        BluetoothDevice d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+        if (d == null) return;
+        String a = d.getAddress();
+        if (BluetoothDevice.ACTION_UUID.equals(i.getAction())) {
+            if (!a.equalsIgnoreCase(asked) || linked.contains(a)) return;
+            long now = SystemClock.elapsedRealtime();
+            if (silent > 0 && now - answerAt < QUICK_MS) quick = true;
+            answerAt = now;
+            silent++;
+            return;
+        }
+        boolean on = BluetoothDevice.ACTION_ACL_CONNECTED.equals(i.getAction());
+        if (on ? linked.add(a) : linked.remove(a)) L.i("Bluetooth: " + d.getName() + (on ? " connected" : " gone"));
+    } };
+    @Override public void look(String a) {
+        silent = 0;
+        quick = false;
+        askedAt = SystemClock.elapsedRealtime();
+        asked = a;
+        ask(a);
+    }
+    private void ask(String a) {
+        try { BluetoothAdapter.getDefaultAdapter().getRemoteDevice(a).fetchUuidsWithSdp(); }
+        catch (Throwable t) { L.w("look", t); }
+    }
+    @Override public int near(String a) {
+        if (quick || linked.contains(a) || a.equalsIgnoreCase(handsFree()) || linkUp(a)) return 1;
+        // Once could be a busy radio. Without CarPlay the car keeps calling its phones itself, and ours has to wait.
+        if (silent >= 2 || silent == 1 && SystemClock.elapsedRealtime() - askedAt > 12000) return -1;
+        if (silent == 1) ask(a);            // does nothing while it's still asking
+        return 0;
+    }
 
     private boolean call(String name, String a) {
         try {
