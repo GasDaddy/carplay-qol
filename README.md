@@ -18,6 +18,11 @@ buttons useful in CarPlay, and moves wireless CarPlay to another iPhone from the
 You can [choose other buttons](#choosing-buttons) for the four CarPlay screens and the app. Without CarPlay the short presses do what
 they always did. Each feature can be turned off.
 
+![The settings on the car's screen: which button opens what, with an On/Off switch for each feature](docs/settings.png)
+
+The settings on the car's screen. The row above these, not shown, has the switch for automatic reconnecting and
+**Reconnect now**.
+
 ## Tested on
 
 One car: a 2024 Ioniq 5 (USA), software `NEEV23.USA.S5W_M.V016.010.260903`, NEMESIS 1.17.4, `projection.carplay-aa`
