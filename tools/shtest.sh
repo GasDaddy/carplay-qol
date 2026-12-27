@@ -56,6 +56,26 @@ key_filter on; eq "$(settings get secure $S)" "$ME" "on twice"
 key_filter off; eq "$(settings get secure $S) $(settings get secure accessibility_enabled)" " 0" "off"
 print a/b:c/d > $D/s.$S; print 1 > $D/s.accessibility_enabled; key_filter on; eq "$(settings get secure $S)" "a/b:c/d:$ME" "beside others"
 key_filter off; eq "$(settings get secure $S) $(settings get secure accessibility_enabled)" "a/b:c/d 1" "others stay on"
+# reconnecting must not shut out the phone it's for; a switch does shut out the old one
+(
+    . /w/package/scripts/common.sh; load_conf; HOLD_OFF_S=2; block() { print "$1" > $D/blocked; }; unblock() { rm -f $D/blocked; }; sleep() { command sleep 0.2; }
+    print "1 AA keep" > $D/switch; S_LAST="0 AA"; hold_off xx; [ -f $D/block.id ] && print bad > $D/r1 || print ok > $D/r1
+    block() { print "$1" > $D/was; }; print "2 BB" > $D/switch; S_LAST="1 AA keep"; hold_off yy; cat $D/was > $D/r2
+)
+eq "$(cat $D/r1)" ok "reconnect: nothing blocked"; eq "$(cat $D/r2)" yy "switch: old phone blocked"
+
+# the report: collected for the app, and put on a stick only if there is one
+R=$D/rep; mkdir -p $R/apps/carplay.qol/scripts $R/apps/projection.x $R/state $R/files $R/sd $R/usb0 $R/bin
+cp /w/package/scripts/common.sh $R/apps/carplay.qol/scripts/; print 'id=projection.x\npackage-version=1.0.16' > $R/apps/projection.x/NEMESIS.data
+print 'map_button=map' > $R/state/settings.conf; print 'service line' > $R/state/service.log; print 'app line' > $R/sd/log.txt; print 'trace line' > $R/state/trace-2.log
+for c in getprop logcat; do print '#!/bin/mksh\nprint "'$c' $*"' > $R/bin/$c; chmod 755 $R/bin/$c; done
+rep() { PATH=$R/bin:$PATH QOL_HERE=$R/apps/carplay.qol QOL_STATE=$R/state QOL_APPFILE=$R/files/switch QOL_SD=$R/sd QOL_MOUNTS=$R/mounts QOL_USB=$R/usb mksh /w/package/bin/report.sh $1; }
+rep collect; t=$(cat $R/files/report.raw)
+for w in '== settings' 'map_button=map' 'service line' 'app line' 'trace line' 'projection.x 1.0.16' 'hotspot: off' 'logcat -d'; do case "$t" in *"$w"*) ok=1 ;; *) ok="no $w" ;; esac; eq "$ok" 1 "report: collected"; done
+eq "$(ls $R/files/report.done)" $R/files/report.done "report: says it's done"
+print final > $R/files/report.txt; print "/dev/x /data ext4 rw" > $R/mounts; rep usb; eq "$(cat $R/files/report.done)" "" "report: no stick"
+print "/dev/fuse $R/usb0 fuse rw 0 0" >> $R/mounts; rep usb; eq "$(cat $R/files/report.done) $(cat $R/usb0/carplay-qol-report.txt)" "$R/usb0 final" "report: on the stick"
+print "/dev/fuse $R/usb9 fuse rw 0 0" > $R/mounts; rep usb; eq "$(cat $R/files/report.done)" "" "report: a stick that can't be written"
 echo "$n shell checks passed"; rm -r $D
 
 # the uninstall hook: an update keeps the settings, an uninstall leaves nothing of ours

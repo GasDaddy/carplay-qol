@@ -26,7 +26,8 @@ import java.util.Map;
 public class SettingsActivity extends Activity implements KeyFilter.Learner {
     private static final int BACK = 0xff0e1216, CARD = 0xff1b2127, LINE = 0xff2b333b, TEXT = 0xfff2f4f6, DIM = 0xffa3adb7,
             BLUE = 0xff2f80ed, GREY = 0xff39434d;
-    private static final String[] OPENS = {"CarPlay Home", "CarPlay Maps", "CarPlay Phone", "Now Playing", "App"};
+    private static final String[] OPENS = {"CarPlay Home Screen", "CarPlay Map Screen", "CarPlay Phone Screen", "CarPlay Now Playing Screen", "Fav App", "Siri"};
+    private static final int[] ORDER = {Conf.HOME, Conf.MAPS, Conf.PHONE, Conf.MUSIC, Conf.SIRI, Conf.APP};
     private static final int WAIT = 15000;
     private static final Map<String, String> SAVING = new HashMap<>();     // chosen, not in the file yet
 
@@ -34,7 +35,12 @@ public class SettingsActivity extends Activity implements KeyFilter.Learner {
     private LinearLayout left, right;
     private View ask, apps;
     private LinearLayout appRows;
-    private TextView askTitle, askText;
+    private TextView askTitle, askText, auto, reconnect, tryApp;
+    private boolean running;                // CarPlay, when the screen was last drawn
+    private final Runnable look = new Runnable() { public void run() {
+        if (CarPlay.active(SettingsActivity.this) != running) show();
+        main.postDelayed(this, 2000);
+    } };
     private volatile int choosing = -1;
     private int taken = -1;                 // the key that was pressed for us, until it is let go
     private final Runnable giveUp = new Runnable() { public void run() { stopAsking(); } };
@@ -47,9 +53,16 @@ public class SettingsActivity extends Activity implements KeyFilter.Learner {
         LinearLayout page = column();
         page.setPadding(px(28), px(8), px(28), px(10));
         LinearLayout top = row();
-        TextView t = text("CarPlay Buttons", 26, TEXT);
+        TextView t = text("CarPlay Button Preferences", 26, TEXT);
         t.setTypeface(Typeface.DEFAULT_BOLD);
         top.addView(t, new LinearLayout.LayoutParams(0, -2, 1));
+        top.addView(text("Force wireless CarPlay reconnect", 18, DIM));
+        top.addView(auto = button("On", BLUE, new View.OnClickListener() { public void onClick(View v) {
+            save(Collections.singletonMap("auto_reconnect", conf().on("auto_reconnect") ? "0" : "1"));
+        } }));
+        top.addView(reconnect = button("Reconnect now", GREY, new View.OnClickListener() { public void onClick(View v) {
+            startService(new android.content.Intent(SettingsActivity.this, MainService.class).setAction("com.carplayqol.action.RECONNECT"));
+        } }));
         top.addView(button("Close", GREY, new View.OnClickListener() { public void onClick(View v) { finish(); } }));
         page.addView(top, new LinearLayout.LayoutParams(-1, px(54)));
         ScrollView s = new ScrollView(this);
@@ -67,8 +80,8 @@ public class SettingsActivity extends Activity implements KeyFilter.Learner {
         setContentView(all);
     }
 
-    @Override protected void onResume() { super.onResume(); show(); }
-    @Override protected void onPause() { stopAsking(); super.onPause(); }
+    @Override protected void onResume() { super.onResume(); show(); main.postDelayed(look, 2000); }
+    @Override protected void onPause() { main.removeCallbacks(look); stopAsking(); super.onPause(); }
 
     @Override public void onBackPressed() { if (apps.getVisibility() == View.VISIBLE) apps.setVisibility(View.GONE); else if (ask.getVisibility() == View.VISIBLE) stopAsking(); else finish(); }
 
@@ -81,43 +94,53 @@ public class SettingsActivity extends Activity implements KeyFilter.Learner {
 
     private void show() {
         final Conf c = conf();
+        running = CarPlay.active(this);
+        boolean by = c.on("auto_reconnect");
+        auto.setText(by ? "On" : "Off");
+        auto.setBackground(round(by ? BLUE : GREY, 10));
+        reconnect.setBackground(round(running ? GREY : BLUE, 10));
         left.removeAllViews();
         right.removeAllViews();
         heading(left, "Buttons, while CarPlay is on");
-        for (int i = 0; i < OPENS.length; i++) {
-            final int a = i;
-            final boolean on = c.key(a) > 0;
-            LinearLayout r = line(left, opens(c, a), Buttons.title(c.key(a)));
-            r.addView(button("Change", BLUE, new View.OnClickListener() { public void onClick(View v) { choose(a); } }));
-            if (on) r.addView(button("Turn off", GREY, new View.OnClickListener() { public void onClick(View v) {
-                save(Collections.singletonMap(Conf.setting(a), "off"));
+        for (final int a : ORDER) {
+            final int key = c.key(a), back = key > 0 ? key : Buttons.back(c, a);
+            String b = back > 0 ? Buttons.title(back) : "No button yet";
+            final boolean siri = a == Conf.SIRI;       // stays on the voice button: a switch, nothing to choose
+            LinearLayout r = siri ? line(left, "Disable car's voice assistant", (key > 0 && key != Buttons.VOICE ? b : "Voice button tap (wheel)") + " starts Siri")
+                    : line(left, OPENS[a], a == Conf.APP ? b + ": " + Apps.title(c) : b);
+            if (a == Conf.APP) r.addView(button("Pick app", GREY, new View.OnClickListener() { public void onClick(View v) { chooseApp(); } }));
+            if (!siri) r.addView(button("Change", GREY, new View.OnClickListener() { public void onClick(View v) { choose(a); } }));
+            r.addView(button(key > 0 ? "On" : "Off", key > 0 ? BLUE : GREY, new View.OnClickListener() { public void onClick(View v) {
+                if (key > 0) save(Buttons.turnOff(c, a));
+                else if (back > 0) save(Collections.singletonMap(Conf.setting(a), Buttons.setting(back)));
+                else if (siri) save(Buttons.assign(c, a, Buttons.VOICE));       // from whatever has it now
+                else choose(a);
             } }));
         }
-        LinearLayout app = line(left, "Which app", Apps.title(c));
-        if (CarPlay.up(this) && Apps.url(c) != null) app.addView(button("Try it", GREY, new View.OnClickListener() { public void onClick(View v) {
-            CarPlay.open(SettingsActivity.this, conf(), Conf.APP);
-        } }));
-        app.addView(button("Choose", BLUE, new View.OnClickListener() { public void onClick(View v) { chooseApp(); } }));
-        heading(right, "Music and phones");
+        heading(right, "More settings");
+        toggle(right, "Mute button (wheel) pauses media", "Press again to play", "mute_pauses", c.on("mute_pauses"));
         toggle(right, "Swap fast forward and rewind", "Track buttons, while CarPlay is playing", "swap_tracks", c.yes("swap_tracks"));
-        toggle(right, "Mute also pauses", "Press again to play", "mute_pauses", c.on("mute_pauses"));
         final boolean sw = c.on("phone_switch");
-        toggle(right, "Hold phone button to switch iPhones", "Moves wireless CarPlay to another iPhone", "phone_switch", sw);
+        final int ms = c.num("hold_ms", 3000, 300, 5000);
+        LinearLayout r = line(right, "Hold phone button to switch iPhones", !sw ? "Moves wireless CarPlay to another iPhone"
+                : "Hold for " + (ms % 1000 == 0 ? ms / 1000 + (ms == 1000 ? " second" : " seconds") : ms / 1000f + " seconds"));
         if (sw) {
-            final int ms = c.num("hold_ms", 3000, 300, 5000);
-            LinearLayout r = line(right, "How long to hold", ms % 1000 == 0 ? ms / 1000 + (ms == 1000 ? " second" : " seconds") : ms / 1000f + " seconds");
-            r.addView(button("\u2212", GREY, new View.OnClickListener() { public void onClick(View v) { hold(ms - 500); } }));
-            r.addView(button("+", GREY, new View.OnClickListener() { public void onClick(View v) { hold(ms + 500); } }));
-            toggle(right, "Messages while switching", "On the car's screen", "notices", c.on("notices"));
+            r.addView(narrow(button("\u2212", GREY, new View.OnClickListener() { public void onClick(View v) { hold(ms - 500); } })));
+            r.addView(narrow(button("+", GREY, new View.OnClickListener() { public void onClick(View v) { hold(ms + 500); } })));
         }
+        onOff(r, "phone_switch", sw);
+        toggle(right, "Show popup overlay", "When switching phones", "notices", c.on("notices"));
+        LinearLayout h = line(right, "Home button not working?", running ? "Teach home icon press" : "Start CarPlay to teach home icon press");
+        if (running) h.addView(button("Teach", GREY, new View.OnClickListener() { public void onClick(View v) { Teach.start(SettingsActivity.this); } }));
+        line(right, "Something not working?", "Saves a file with no personal identifiers").addView(
+                button("Save report", GREY, new View.OnClickListener() { public void onClick(View v) { report(); } }));
     }
-
-    private static String opens(Conf c, int action) { return action == Conf.APP ? "App: " + Apps.title(c) : OPENS[action]; }
 
     private void chooseApp() {
         appRows.removeAllViews();
         Conf c = conf();
         String now = Apps.title(c);
+        tryApp.setVisibility(CarPlay.active(this) && Apps.url(c) != null ? View.VISIBLE : View.GONE);
         LinearLayout r = null;
         for (int i = 0; i < Apps.ALL.length; i++) {
             final String[] a = Apps.ALL[i];
@@ -133,13 +156,30 @@ public class SettingsActivity extends Activity implements KeyFilter.Learner {
         apps.setVisibility(View.VISIBLE);
     }
 
+    private void report() {
+        main.removeCallbacks(giveUp);
+        askTitle.setText("Saving a report...");
+        askText.setText("This takes a few seconds");
+        ask.setVisibility(View.VISIBLE);
+        final android.content.Context app = getApplicationContext();
+        new Thread("report") { @Override public void run() {
+            final String to = Report.save(app);
+            main.post(new Runnable() { public void run() {
+                askTitle.setText(to == null ? "Couldn't save the report" : to.isEmpty() ? "No USB stick found" : "Report saved on the USB stick");
+                askText.setText(to == null ? "Try again. If it keeps happening, restart the head unit." : (to.isEmpty()
+                        ? "The report is in the car's own storage: carplay-qol/" + Report.NAME + ". To take it with you, put in a USB stick and save again."
+                        : "It's called " + Report.NAME + ".") + " Phone names and addresses are replaced, but look through it before you share it.");
+            } });
+        } }.start();
+    }
+
     private void hold(int ms) { save(Collections.singletonMap("hold_ms", "" + Math.max(1000, Math.min(5000, ms / 500 * 500)))); }
 
     // ---- choosing a button by pressing it
 
     private void choose(int action) {
         choosing = action;
-        askTitle.setText("Press the button for " + opens(conf(), action));
+        askTitle.setText("Press the button for " + OPENS[action]);
         askText.setText("On the wheel or by the screen");
         ask.setVisibility(View.VISIBLE);
         KeyFilter.learner = this;
@@ -171,7 +211,7 @@ public class SettingsActivity extends Activity implements KeyFilter.Learner {
         Map<String, String> m = Buttons.assign(c, a, key);
         L.i("settings: pressed " + key + " for " + Conf.setting(a) + " -> " + m);
         if (m == null) {
-            askText.setText("The phone button answers calls and switches iPhones, so it can only open CarPlay Phone. Press another one.");
+            askText.setText("The phone button answers calls and switches iPhones, so it can only open the CarPlay Phone Screen. Press another one.");
             main.removeCallbacks(giveUp);
             main.postDelayed(giveUp, WAIT);
             return;
@@ -179,8 +219,8 @@ public class SettingsActivity extends Activity implements KeyFilter.Learner {
         save(m);
         if (other >= 0 && other != a) {
             String now = m.get(Conf.setting(other));
-            askTitle.setText(Buttons.title(key) + " now opens " + opens(c, a));
-            askText.setText(opens(c, other) + ": " + ("off".equals(now) ? "off" : Buttons.title(c.key(a))));
+            askTitle.setText(Buttons.title(key) + " now opens " + OPENS[a]);
+            askText.setText(OPENS[other] + ": " + ("off".equals(now) ? "off" : Buttons.title(c.key(a))));
             choosing = -1;
             KeyFilter.learner = null;
             main.removeCallbacks(giveUp);
@@ -217,6 +257,12 @@ public class SettingsActivity extends Activity implements KeyFilter.Learner {
                 main.postDelayed(giveUp, 5000);
             } });
         } }.start();
+    }
+
+    /** For Teach. */
+    static boolean store(android.content.Context c, Map<String, String> change) {
+        synchronized (SAVING) { SAVING.putAll(change); }
+        return write(c.getFilesDir());
     }
 
     private static synchronized boolean write(File dir) {
@@ -270,7 +316,11 @@ public class SettingsActivity extends Activity implements KeyFilter.Learner {
         back.setBackgroundColor(0xd9000000);
         back.setClickable(true);
         box.setPadding(px(24), px(16), px(24), px(20));
-        top.addView(text("Which app should the button open?", 24, TEXT), new LinearLayout.LayoutParams(0, -2, 1));
+        top.addView(text("Which app is your Fav App?", 24, TEXT), new LinearLayout.LayoutParams(0, -2, 1));
+        top.addView(tryApp = button("Try it", GREY, new View.OnClickListener() { public void onClick(View v) {
+            apps.setVisibility(View.GONE);
+            CarPlay.open(SettingsActivity.this, conf(), Conf.APP);
+        } }));
         top.addView(button("Close", GREY, new View.OnClickListener() { public void onClick(View v) { apps.setVisibility(View.GONE); } }));
         box.addView(top, new LinearLayout.LayoutParams(-1, px(54)));
         box.addView(appRows = column());
@@ -279,8 +329,10 @@ public class SettingsActivity extends Activity implements KeyFilter.Learner {
         return back;
     }
 
-    private void toggle(LinearLayout to, String title, String sub, final String setting, final boolean on) {
-        LinearLayout r = line(to, title, sub);
+    private void toggle(LinearLayout to, String title, String sub, String setting, boolean on) {
+        onOff(line(to, title, sub), setting, on);
+    }
+    private void onOff(LinearLayout r, final String setting, final boolean on) {
         r.addView(button(on ? "On" : "Off", on ? BLUE : GREY, new View.OnClickListener() { public void onClick(View v) {
             save(Collections.singletonMap(setting, on ? "0" : "1"));
         } }));
@@ -300,7 +352,7 @@ public class SettingsActivity extends Activity implements KeyFilter.Learner {
         words.addView(text(title, 20, TEXT));
         words.addView(text(sub, 16, DIM));
         r.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
-        to.addView(r, new LinearLayout.LayoutParams(-1, px(58)));
+        to.addView(r, new LinearLayout.LayoutParams(-1, px(48)));        // six rows just fit under the car's status bar
         return r;
     }
 
@@ -317,10 +369,12 @@ public class SettingsActivity extends Activity implements KeyFilter.Learner {
         return t;
     }
 
+    private TextView narrow(TextView t) { t.setMinWidth(px(50)); return t; }
+
     private LinearLayout card() {
         LinearLayout l = column();
         l.setBackground(round(CARD, 16));
-        l.setPadding(px(22), px(10), px(22), px(10));
+        l.setPadding(px(22), px(8), px(22), px(8));
         return l;
     }
     private LinearLayout column() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l; }

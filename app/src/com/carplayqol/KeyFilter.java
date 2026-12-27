@@ -46,6 +46,8 @@ public class KeyFilter extends AccessibilityService {
         int a = Buttons.taken(conf, key), cmd = a < 0 && conf.yes("swap_tracks") ? Buttons.swapped(key) : 0;
         if (Buttons.covered(conf, key, CarPlay.opensCarPlay(this, key))) a = Conf.HOME;
         if (a < 0 && cmd == 0 || !CarPlay.up(this) || CarPlay.inCall(this)) return 0;
+        // The car itself passes its voice button on to Siri or its own assistant while one of them is on
+        if (a == Conf.SIRI && (!Siri.ready(this) || key == Buttons.VOICE && (Siri.on(this) || CarPlay.carAssistant(this)))) return 0;
         if (a >= 0) {
             CarPlay.open(this, conf, a);
             return JUST_EATEN;

@@ -236,7 +236,7 @@ trace() {
     print -r -- $(( (TRACE_N + 1) % 5 )) > "$STATE/trace.n"
     rm -f "$_t"
     (
-        logcat -b main -b system -b events -v time -f "$_t" '[1313164544]:V' hostapd:V SoftapController:V dnsmasq:V Netd:V CarPlayQoL:V WlcpBridge:V BTCMService:V CarPlay_:I Iap2Service:V PhoneProjection:I '*:S' 3<&- &
+        logcat -b main -b system -b events -v time -f "$_t" '[1313164544]:V' hostapd:V SoftapController:V dnsmasq:V Netd:V CarPlayQoL:V WlcpBridge:V BTCMService:V CarPlay_:I Iap2Service:V PhoneProjection:I NemWifiAp:V WifiMonitor:D WifiService:D '*:S' 3<&- &
         _lp=$!
         sleep 100
         kill $_lp
@@ -347,6 +347,7 @@ hold_off() {
         S_NOW=
     done
     [ -n "$S_NOW" ] || { log "switch not started: nothing blocked"; return 0; }
+    case "$S_NOW" in *" keep") log "reconnecting: nothing blocked"; return 0 ;; esac    # the phone we'd block is the one we want
     _mine=$S_NOW
     print -r -- "$_mine" > "$STATE/block.id"
     block "$1"

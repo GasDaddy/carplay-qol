@@ -46,6 +46,22 @@ final class CarPlay {
         } catch (Throwable t) { L.w("screen in front", t); return true; }
     }
 
+    /** The car's own voice assistant is on the screen. */
+    static synchronized boolean carAssistant(Context c) {
+        try {
+            if (modes == null) modes = new ModeManager(c.getApplicationContext());
+            return modes.isForegroundPackage("com.mobis.voicehandler");
+        } catch (Throwable t) { L.w("screen in front", t); return false; }
+    }
+
+    /** The car's Wi-Fi screen: it turns the hotspot off as soon as it opens, for Wi-Fi to be switched on. */
+    static synchronized boolean wifiScreen(Context c) {
+        try {
+            if (modes == null) modes = new ModeManager(c.getApplicationContext());
+            return modes.isForegroundPackage("com.hkmc.wifisettings");
+        } catch (Throwable t) { L.w("screen in front", t); return false; }
+    }
+
     /** Whether the car's own setting for a star button is to open CarPlay. */
     static synchronized boolean opensCarPlay(Context c, int key) {
         if (key != 294 && key != 279) return false;
@@ -79,6 +95,7 @@ final class CarPlay {
                 String url = Apps.url(conf);
                 if (url != null) show(c, URL, url); else L.i("app: can't open \"" + conf.str("app") + "\"");
                 break;
+            case Conf.SIRI: Siri.press(c); break;
         }
     }
 

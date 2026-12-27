@@ -6,14 +6,14 @@ import java.util.TreeMap;
 /** The car's buttons: their key codes and names, and who has to handle a press. No Android in here. */
 final class Buttons {
     static final int PHONE = 5, TRACK_UP = 166, TRACK_DOWN = 167, SEEK_UP = 225, SEEK_DOWN = 226;
-    static final int MAP = 260, NAV = 255, MEDIA = 251, STAR = 294, SCREEN_STAR = 279;
+    static final int MAP = 260, NAV = 255, MEDIA = 251, STAR = 294, SCREEN_STAR = 279, VOICE = 264;
     private static final Object[][] ALL = {         // code, name in settings.conf, name on the screen
-        {STAR, "star", "Star, on the wheel"}, {SCREEN_STAR, "screen_star", "Star, by the screen"},
-        {MAP, "map", "MAP"}, {NAV, "nav", "NAV"}, {MEDIA, "media", "MEDIA"}, {PHONE, "phone", "Phone, on the wheel"},
-        {254, "mode", "MODE, on the wheel"}, {264, "voice", "Voice, on the wheel"},
-        {TRACK_UP, "track_up", "Track up, on the wheel"}, {TRACK_DOWN, "track_down", "Track down, on the wheel"},
-        {SEEK_UP, "seek_up", "SEEK up"}, {SEEK_DOWN, "seek_down", "SEEK down"},
-        {223, "tune_up", "TUNE up"}, {224, "tune_down", "TUNE down"}, {252, "radio", "RADIO"}, {267, "setup", "SETUP"},
+        {STAR, "star", "Star button (wheel)"}, {SCREEN_STAR, "screen_star", "Star button (by the screen)"},
+        {MAP, "map", "MAP button"}, {NAV, "nav", "NAV button"}, {MEDIA, "media", "MEDIA button"}, {PHONE, "phone", "Phone button (wheel)"},
+        {254, "mode", "MODE button (wheel)"}, {VOICE, "voice", "Voice button (wheel)"},
+        {TRACK_UP, "track_up", "Track up button (wheel)"}, {TRACK_DOWN, "track_down", "Track down button (wheel)"},
+        {SEEK_UP, "seek_up", "SEEK up button"}, {SEEK_DOWN, "seek_down", "SEEK down button"},
+        {223, "tune_up", "TUNE up button"}, {224, "tune_down", "TUNE down button"}, {252, "radio", "RADIO button"}, {267, "setup", "SETUP button"},
     };
 
     static int code(String setting) {
@@ -65,13 +65,30 @@ final class Buttons {
     }
 
     /** The settings to change so that this key opens this action. If it opened something else, that gets the
-     *  button this one had. Null: the button can't be used. */
+     *  button this one had; Siri is on the voice button or off. Null: the button can't be used. */
     static Map<String, String> assign(Conf c, int action, int key) {
-        if (fixed(key) || key == PHONE && action != Conf.PHONE) return null;
+        if (fixed(key) || key == PHONE && action != Conf.PHONE || action == Conf.SIRI && key != VOICE) return null;
         Map<String, String> r = new TreeMap<>();
         int other = c.action(key), old = c.key(action);
-        if (other >= 0 && other != action) r.put(Conf.setting(other), old == PHONE ? "off" : setting(old));
+        if (other >= 0 && other != action) r.put(Conf.setting(other), old == PHONE || other == Conf.SIRI ? "off" : setting(old));
         r.put(Conf.setting(action), setting(key));
         return r;
+    }
+
+    /** Off, but the button is remembered for when it's turned on again. */
+    static Map<String, String> turnOff(Conf c, int action) {
+        Map<String, String> r = new TreeMap<>();
+        r.put(Conf.setting(action), "off");
+        if (c.key(action) > 0) r.put(Conf.setting(action) + "_was", setting(c.key(action)));
+        return r;
+    }
+
+    /** The button this would get when it's turned on: the one it had, else its usual one. -1 if there's none, or if
+     *  that button opens something else by now: then one has to be picked. */
+    static int back(Conf c, int action) {
+        Conf t = new Conf();
+        t.line(Conf.setting(action) + "=" + c.str(Conf.setting(action) + "_was"));
+        int key = t.key(action);
+        return key > 0 && !fixed(key) && c.action(key) < 0 ? key : -1;
     }
 }

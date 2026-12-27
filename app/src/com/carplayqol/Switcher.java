@@ -25,6 +25,12 @@ import java.util.Map;
  *  - When it has to go back, the old phone's link is up, but nothing runs on it: that is opened afresh too.
  *  - The car lists CarPlay as running for up to 40 s while it only waits for the phone to start AirPlay over
  *    Wi-Fi. That isn't a switch yet: only active() is. If it takes too long, the link is opened afresh.
+ *  - Sometimes CarPlay doesn't start at all until the head unit is restarted. What can keep it from starting is only
+ *    in memory: that same address, NEMESIS's mark that CarPlay "was ended, waits for its button" (each switch leaves
+ *    it on the old phone; opening the link takes it off), or a link nothing runs on. reconnect() clears all three.
+ *  - The iPhone needs the car's hotspot. The car's Wi-Fi screen turns that off, and with the car's Wi-Fi off nothing
+ *    turned it back on (Dec 26, 22:18: link up, CarPlay icon in Device Connections, no hotspot to join). So without a
+ *    session the hotspot comes first. While the car itself is on Wi-Fi it can't have one.
  *  - The old phone is still on the car's Wi-Fi and takes the session back within a second. The root
  *    service (scripts/common.sh, hold_off) keeps it out for a while; accepted() tells it when.
  */
@@ -32,7 +38,8 @@ final class Switcher {
     static final long POLL = 250;
     static final long LOOK_MS = 14000, SETTLE = 500, SETTLE_MAX = 5000, SWITCH_MS = 35000, NO_BT_MS = 15000, BACK_MS = 30000;
     static final long ACCEPT_AFTER = 1000, OPEN_AFTER = 3000, OPEN_EVERY = 8000, REDO_AFTER = 15000, REOPEN = 700, BT_AGAIN = 7000, FRESH_AFTER = 1500;
-    static final long SKIP_MS = 5 * 60000, ENDED = 1500, EVICT_EVERY = 3000;
+    static final long SKIP_MS = 5 * 60000, ENDED = 1500, EVICT_EVERY = 3000, HOTSPOT_MS = 15000, HOTSPOT_AGAIN = 5000;
+    static final int ON = 1, OFF = 0, CHANGING = 2, WIFI = -1;
 
     interface Env {
         List<String[]> phones();        // paired iPhones: {address, name}
@@ -49,7 +56,10 @@ final class Switcher {
         void look(String a);            // starts asking whether the phone is there
         int near(String a);             // 1: it is, -1: it isn't, 0: don't know yet
         void accepted(String a);        // a switch to a is under way
+        void reconnecting(String a);    // the same phone again: nobody is kept out, and the car's log is saved
         boolean front();                // CarPlay is on screen
+        int hotspot();                  // the car's own: ON, OFF, CHANGING, or WIFI: the car is on someone else's
+        void startHotspot();
         void show();                    // puts it there, if the car doesn't by itself
         void notice(String s);
         void log(String s);
@@ -58,8 +68,8 @@ final class Switcher {
     private final Env e;
     private final Map<String, Long> missed = new HashMap<>();   // address -> when a switch to it failed
     private String[] to, back;
-    private boolean busy, looking, returning, told, stale, fresh, ended, front;
-    private long start, hfAt, upAt, openedAt, reopenAt, noHfAt, thereAt, joinedAt, seenAt, idleAt, evictAt;
+    private boolean busy, looking, returning, again, told, stale, fresh, ended, front, needsHotspot;
+    private long start, hfAt, upAt, openedAt, reopenAt, noHfAt, thereAt, joinedAt, seenAt, idleAt, evictAt, askedAt;
     private int opens, redos, connects;
 
     Switcher(Env e) { this.e = e; }
@@ -74,6 +84,11 @@ final class Switcher {
         List<String[]> all = candidates(e.phones(), order);
         String on = current();
         boolean session = on != null;
+        if (!session && !e.live() && (wanted == null || wanted.trim().isEmpty())) {     // a hold, and CarPlay isn't up at all
+            String[] h = here(e.phones());
+            Long at = h == null ? null : missed.get(key(h));
+            if (h != null && (at == null || now - at >= SKIP_MS)) { reconnect(now); return; }   // next hold: the next phone
+        }
         if (!session) on = e.handsFree();
         String[] t = pick(all, wanted, on);
         if (wanted == null || wanted.trim().isEmpty()) t = skipMissed(all, on, t, now);
@@ -81,17 +96,78 @@ final class Switcher {
         if (t == null) { e.notice(wanted != null ? "No paired iPhone matches \"" + wanted + "\"." : "No other iPhone is paired."); return; }
         if (session && t[0].equalsIgnoreCase(on)) { e.notice("CarPlay is already on " + t[1] + "."); return; }
         back = on == null || on.equalsIgnoreCase(t[0]) ? null : new String[] {on, name(all, on)};
-        if (!session) { go(t, now); return; }       // nothing to lose
+        if (!session) { if (!onWifi()) go(t, true, now); return; }       // nothing to lose
         e.notice("Looking for " + t[1] + "...");
         to = t; busy = looking = true; start = now; thereAt = joinedAt = -1;
         e.look(t[0]);
     }
 
-    private void go(String[] t, long now) {
+    /** CarPlay again on the phone that's here, for when it doesn't start by itself. */
+    void reconnect(long now) {
+        if (busy) { e.notice("Already switching CarPlay."); return; }
+        List<String[]> all = e.phones();
+        String on = current();
+        if (on != null && e.active()) { e.notice("CarPlay is already on " + name(all, on) + "."); return; }
+        String[] t = here(all);
+        if (t == null) for (String[] p : all) if (p[0].equalsIgnoreCase(e.address())) t = p;
+        if (t == null && !all.isEmpty()) t = all.get(0);
+        if (t == null) { e.notice("No iPhone is paired."); return; }
+        String a = e.address();
+        e.log("reconnect: " + t[1] + (e.joined(t[0]) ? ", on Bluetooth" : ", not on Bluetooth") + (e.linkUp(t[0]) ? ", link up" : ", no link")
+                + ", hotspot " + (e.hotspot() == ON ? "on" : e.hotspot() == OFF ? "off" : e.hotspot() == WIFI ? "off, car's Wi-Fi on" : "changing")
+                + ", CarPlay phone " + (a == null || a.isEmpty() ? "none" : name(all, a)) + (e.live() ? ", car is waiting for CarPlay" : ""));
+        if (onWifi()) return;
+        e.notice("Reconnecting CarPlay on " + t[1] + "...");
+        front = true;
+        back = null;
+        e.reconnecting(t[0]);
+        if (!e.active()) e.clearAddress();
+        e.connect(t[0]);        // refused if it's connected, or just coming or going: step() finds out
+        begin(t, false, now);
+        again = told = needsHotspot = true;
+    }
+
+    private boolean onWifi() {
+        if (e.hotspot() != WIFI) return false;
+        e.notice("The car's Wi-Fi is on. CarPlay can't start until you turn it off.");
+        return true;
+    }
+
+    /** False while the hotspot isn't up yet. The time limits count from when it is. */
+    private boolean hotspot(long now) {
+        int h = e.hotspot();
+        if (h == ON) {
+            needsHotspot = false;
+            if (askedAt < 0) return true;
+            e.log("hotspot: on after " + (now - start) + " ms");
+            stale = !again && e.linkUp(to[0]);      // opened while there was nothing to join
+            start = seenAt = now;
+            return true;
+        }
+        if (onWifi()) { busy = false; return false; }
+        if (h == OFF && (askedAt < 0 || now - askedAt >= HOTSPOT_AGAIN)) {
+            askedAt = now;
+            e.log("hotspot: off, turning it on");
+            e.startHotspot();
+        } else if (askedAt < 0) askedAt = now;       // somebody else is at it
+        if (now - start >= HOTSPOT_MS) { busy = false; e.notice("The car's hotspot doesn't start, and CarPlay needs it. Restart the head unit."); }
+        return false;
+    }
+
+    /** The phone that's on Bluetooth with the car, hands-free first. */
+    private String[] here(List<String[]> all) {
+        String hf = e.handsFree();
+        for (String[] p : all) if (p[0].equalsIgnoreCase(hf)) return p;
+        for (String[] p : all) if (e.joined(p[0]) || e.linkUp(p[0])) return p;
+        return null;
+    }
+
+    private void go(String[] t, boolean hotspot, long now) {
         busy = false;
         e.notice("Switching CarPlay to " + t[1] + "...");
         if (!e.connect(t[0]) && !e.joined(t[0])) { missed(t, now); e.notice("Couldn't start the switch to " + t[1] + "."); return; }
         begin(t, false, now);
+        needsHotspot = hotspot;
     }
 
     private void looked(long now) {
@@ -103,7 +179,7 @@ final class Switcher {
         if (!ready && n >= 0 && now - start < LOOK_MS) return;
         looking = false;
         e.log("look: " + (ready ? in ? "connected" : "there, not connected" : n < 0 ? "not there" : "no steady answer") + " after " + (now - start) + " ms");
-        if (ready) { go(to, now); return; }
+        if (ready) { go(to, false, now); return; }
         busy = false;
         missed(to, now);
         e.notice(to[1] + " isn't nearby. CarPlay stays on " + back[1] + ".");
@@ -123,8 +199,8 @@ final class Switcher {
     }
 
     private void begin(String[] t, boolean ret, long now) {
-        to = t; returning = ret; busy = true; looking = told = stale = fresh = ended = false; start = seenAt = now;
-        hfAt = upAt = openedAt = reopenAt = noHfAt = idleAt = evictAt = -1;
+        to = t; returning = ret; busy = true; looking = again = told = stale = fresh = ended = needsHotspot = false; start = seenAt = now;
+        hfAt = upAt = openedAt = reopenAt = noHfAt = idleAt = evictAt = askedAt = -1;
         opens = redos = connects = 0;
     }
 
@@ -132,6 +208,7 @@ final class Switcher {
     void step(long now) {
         if (!busy) return;
         if (looking) { looked(now); return; }
+        if (needsHotspot && !hotspot(now)) return;
         String on = current();
         boolean active = on != null && e.active();
         if (active) idleAt = -1; else if (idleAt < 0) idleAt = now;
@@ -151,7 +228,7 @@ final class Switcher {
             e.notice("Couldn't switch iPhones. CarPlay is back on " + back[1] + ".");
             return;
         }
-        if (returning && !fresh) {                  // it may look as if CarPlay is back, waiting on the old link
+        if ((returning || again) && !fresh) {                  // it may look as if CarPlay is back, waiting on the old link
             if (now - start < FRESH_AFTER) return;
             fresh = true;
             if (e.linkUp(to[0])) {
@@ -167,7 +244,8 @@ final class Switcher {
             if (!returning) missed(to, now);
             if (returning || back == null) {
                 busy = false;
-                e.notice("CarPlay didn't start on " + to[1] + ". Pick a phone in Device Connections.");
+                if (again && now - seenAt >= NO_BT_MS) e.notice("Couldn't reach " + to[1] + ". Is its Bluetooth on?");
+                else e.notice("CarPlay didn't start on " + to[1] + (again ? ". Restart the head unit if it doesn't work the next time either." : ". Pick a phone in Device Connections."));
             } else {
                 e.notice("Couldn't reach " + to[1] + ". Going back to " + back[1] + ".");
                 begin(back, true, now);
@@ -192,7 +270,7 @@ final class Switcher {
             e.log("link: the other phone came back first, closing -> " + closed + (e.joined(t) ? "" : ", connecting again -> " + e.connect(t)));
             return;
         }
-        if (e.live() && !waiting && !(returning && reopenAt >= 0)) { upAt = -1; return; }     // the old session is still ending
+        if (e.live() && !waiting && !((returning || again) && reopenAt >= 0)) { upAt = -1; return; }     // the old session is still ending
         boolean up = e.linkUp(t);
         if (a != null && !a.isEmpty() && !a.equalsIgnoreCase(t)) {
             if (up) stale = true;

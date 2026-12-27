@@ -17,7 +17,6 @@ final class Apps {
         {"overcast", "Overcast", "overcast:"},
         {"pocket_casts", "Pocket Casts", "pktc:"},
         {"audible", "Audible", "audible:"},
-        {"libby", "Libby", "libby:"},
         {"waze", "Waze", "waze:"},
         {"google_maps", "Google Maps", "comgooglemaps:"},
         {"whatsapp", "WhatsApp", "whatsapp:"},

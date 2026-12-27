@@ -12,7 +12,7 @@ SD=${QOL_SD:-/sdcard/carplay-qol}
               trace-0.log trace-1.log trace-2.log trace-3.log trace-4.log; do
         rm -f "$STATE/$_f"
     done
-    rm -f "$STATE"/press.* "$SD/log.txt" "$SD/log.old.txt" "$SD/mute.txt"
+    rm -f "$STATE"/press.* "$SD/log.txt" "$SD/log.old.txt" "$SD/mute.txt" "$SD/carplay-qol-report.txt"
     rmdir "$STATE" "$SD"            # only if nothing else is in there
 ) </dev/null >/dev/null 2>&1 &
 exit 0

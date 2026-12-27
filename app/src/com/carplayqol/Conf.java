@@ -46,13 +46,15 @@ final class Conf {
         if (e > 0) m.put(l.substring(0, e).trim(), l.substring(e + 1).trim());
     }
 
-    static final int HOME = 0, MAPS = 1, PHONE = 2, MUSIC = 3, APP = 4, ACTIONS = 5;    // what a button can open
-    private static final String[] SETTING = {"home_button", "map_button", "phone_button", "media_button", "app_button"};
-    private static final int[] DEFAULT = {294, 260, 5, 251, -1};     // the app has no button until you pick one
+    static final int HOME = 0, MAPS = 1, PHONE = 2, MUSIC = 3, APP = 4, SIRI = 5, ACTIONS = 6;    // what a button can open
+    private static final String[] SETTING = {"home_button", "map_button", "phone_button", "media_button", "app_button", "siri_button"};
+    private static final int[] DEFAULT = {294, 260, 5, 251, -1, Buttons.VOICE};     // the app has no button until you pick one
 
     /** The action's button as an Android key code, -1 for none. 1 is the default button, as in 1.0.0. */
     int key(int action) {
         String v = str(SETTING[action]).toLowerCase(java.util.Locale.US);
+        // Settings from before 1.3.0 don't mention Siri: it gets the voice button, unless that already has a job here
+        if (action == SIRI && v.isEmpty()) for (int a = 0; a < SIRI; a++) if (key(a) == Buttons.VOICE) return -1;
         if (v.isEmpty() || v.equals("1")) return DEFAULT[action];
         int n = Buttons.code(v);
         if (n < 0) n = num(SETTING[action], -1, 2, 999);

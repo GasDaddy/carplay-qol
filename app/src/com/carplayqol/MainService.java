@@ -15,6 +15,7 @@ public class MainService extends Service {
     private HandlerThread thread;
     private Handler worker;
     private Switcher switcher;
+    private Auto auto;
     private Mute mute;
     static Remote remote;               // KeyFilter uses it too
     private ModeManager modes;
@@ -46,12 +47,27 @@ public class MainService extends Service {
         if (switcher.busy()) worker.postDelayed(this, Switcher.POLL);
     } };
 
+    /** On the switches' own thread, so the two never run at the same time. */
+    private final Runnable watch = new Runnable() { public void run() {
+        try {
+            long now = SystemClock.elapsedRealtime();
+            if (auto.step(Conf.load().on("auto_reconnect"), switcher.busy(), now)) {
+                switcher.reconnect(now);
+                if (switcher.busy()) worker.postDelayed(step, Switcher.POLL);
+            }
+        } catch (Throwable t) { L.w("auto", t); }
+        worker.postDelayed(this, Auto.POLL);
+    } };
+
     @Override public void onCreate() {
         super.onCreate();
         thread = new HandlerThread("switch");
         thread.start();
         worker = new Handler(thread.getLooper());
-        switcher = new Switcher(new Car(this));
+        Car car = new Car(this);
+        switcher = new Switcher(car);
+        auto = new Auto(car);
+        worker.postDelayed(watch, Auto.POLL);
         remote = new Remote(this);
         mute = new Mute(this);
         Root.sweep();
@@ -71,7 +87,8 @@ public class MainService extends Service {
                 if (a.endsWith("STATUS")) { switcher.status(c.str("phones")); return; }
                 if (to == null && CarPlay.inCall(MainService.this)) { L.i("switch: not during a call"); return; }
                 boolean was = switcher.busy();
-                switcher.start(to, c.str("phones"), SystemClock.elapsedRealtime());
+                if (a.endsWith("RECONNECT")) switcher.reconnect(SystemClock.elapsedRealtime());
+                else switcher.start(to, c.str("phones"), SystemClock.elapsedRealtime());
                 if (!was && switcher.busy()) worker.postDelayed(step, Switcher.POLL);
             } catch (Throwable t) { L.w("switch", t); switcher.stop(); }
         } });

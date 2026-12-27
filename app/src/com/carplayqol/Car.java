@@ -7,6 +7,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.net.wifi.WifiManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -23,7 +24,7 @@ import java.util.List;
 import java.util.Set;
 
 /** The head unit for Switcher: Broadcom's Bluetooth manager and PPManager, both hidden, by reflection. */
-final class Car implements Switcher.Env {
+final class Car implements Switcher.Env, Auto.Env {
     private static final String BTCM = "com.broadcom.bt.hfdevice.hfbtcm.HfDeviceBTCMManager";
     private static final int APPLE = 0x4c;
     private final Context c;            // one Car for the app's life: it listens to Bluetooth
@@ -70,6 +71,23 @@ final class Car implements Switcher.Env {
         } }, 1500);
     }
     @Override public boolean active() { return CarPlay.active(c); }
+
+    @Override public int hotspot() {
+        try {
+            WifiManager w = (WifiManager) c.getSystemService(Context.WIFI_SERVICE);
+            int ap = (Integer) w.getClass().getMethod("getWifiApState").invoke(w), wifi = w.getWifiState();
+            return ap == 13 ? Switcher.ON : ap == 10 || ap == 12 || wifi == WifiManager.WIFI_STATE_DISABLING ? Switcher.CHANGING     // 10 to 14: hidden WIFI_AP_STATE_...
+                    : wifi == WifiManager.WIFI_STATE_ENABLED || wifi == WifiManager.WIFI_STATE_ENABLING ? Switcher.WIFI : Switcher.OFF;
+        } catch (Throwable t) { L.w("hotspot", t); return Switcher.ON; }        // can't tell: go on without it
+    }
+    /** As the car does for CarPlay, with the name and password it has saved. By root: it writes a system setting too. */
+    @Override public void startHotspot() {
+        try {
+            java.lang.reflect.Field f = Class.forName("android.net.wifi.IWifiManager$Stub").getDeclaredField("TRANSACTION_setWifiApEnabledForConnectivity");
+            f.setAccessible(true);
+            if (!Root.run(c.getFilesDir(), "service call wifi " + f.getInt(null) + " i32 0 i32 1 >/dev/null 2>&1")) L.i("hotspot: the root shell didn't answer");
+        } catch (Throwable t) { L.w("start hotspot", t); }
+    }
 
     private Object pp() { return c.getSystemService("phoneprojection"); }
     @Override public String address() {
@@ -190,15 +208,39 @@ final class Car implements Switcher.Env {
         return null;
     }
 
+    // ---- for Auto
+    @Override public boolean session() {
+        String usb = CarPlay.prop("sys.usb.state");
+        return usb != null && usb.contains("carplay") || CarPlay.active(c);
+    }
+    @Override public String linked() {
+        for (String[] p : phones()) if (linkUp(p[0])) return p[0];
+        return null;
+    }
+    @Override public boolean held() {
+        BluetoothAdapter a = BluetoothAdapter.getDefaultAdapter();
+        return CarPlay.inCall(c) || CarPlay.wifiScreen(c) || a != null && a.isDiscovering();
+    }
+
     /** files/switch, read by the root service. */
-    @Override public void accepted(String a) {
-        try (OutputStream o = c.openFileOutput("switch", 0)) { o.write((System.currentTimeMillis() + " " + a + "\n").getBytes("US-ASCII")); }
+    @Override public void accepted(String a) { tell(a); }
+    @Override public void reconnecting(String a) {
+        tell(a + " keep");
+        new Thread("trace") { @Override public void run() {
+            Root.run(c.getFilesDir(), "sh /data/nemesis/apps/carplay.qol/bin/trace.sh </dev/null >/dev/null 2>&1 & true");
+        } }.start();
+    }
+    private void tell(String s) {
+        try (OutputStream o = c.openFileOutput("switch", 0)) { o.write((System.currentTimeMillis() + " " + s + "\n").getBytes("US-ASCII")); }
         catch (Throwable t) { L.w("files/switch", t); }
     }
 
     @Override public void notice(String s) {
         L.i("notice: " + s);
-        if (Conf.load().on("notices")) c.sendBroadcast(new Intent("com.hkmc.intent.action.TOAST")
+        if (Conf.load().on("notices")) toast(c, s);
+    }
+    static void toast(Context c, String s) {
+        c.sendBroadcast(new Intent("com.hkmc.intent.action.TOAST")
                 .putExtra("com.hkmc.intent.extra.TOAST_MESSAGE", s).putExtra("com.hkmc.intent.extra.TOAST_POPUPSHOWING", true));
     }
     @Override public void log(String s) { L.i(s); }
